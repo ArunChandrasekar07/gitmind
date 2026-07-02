@@ -204,7 +204,7 @@ GitHub API   AI Router
 # ✦ Product Preview
 
 <p align="center">
-<img src="https://raw.githubusercontent.com/ArunChandrasekar07/gitmind/main/docs/landing.png" width="100%">
+<img src="https://raw.githubusercontent.com/ArunChandrasekar07/gitmind/main/frontend/public/gitmind.png" width="100%">
 </p>
 
 ---
