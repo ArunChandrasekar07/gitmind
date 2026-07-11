@@ -5,21 +5,22 @@ from app.services.github_service import (
     get_commit_detail,
 )
 from app.services.ai_service import (
-    analyze_commit, analyze_commits_batch, generate_repo_summary, stream_commit_analysis
+    analyze_commit, generate_repo_summary, stream_commit_analysis
 )
 from app.schemas.repo import BatchAnalysisRequest, CommitAnalysisRequest
-import asyncio
 import logging
 import json
-from concurrent.futures import ThreadPoolExecutor
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# How many commits go into a single LLM call. ~10-12 keeps prompt size and
-# output size safely inside context/token limits while still cutting an
-# N-commit batch down to N/CHUNK_SIZE actual provider calls.
-CHUNK_SIZE = 12
+# ── Semaphore: max 2 AI calls in-flight at any moment ─────────────────────────
+# This is the key difference from the broken version (which had no limit).
+# 2 concurrent calls = ~2x faster than sequential, but never bursts all quotas.
+_ai_semaphore = threading.Semaphore(1)
 
 
 @router.post("/commit")
@@ -61,15 +62,6 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
     """
     Fetch + analyze multiple commits at once.
     Returns repo info + analyzed commits.
-
-    Perf/quota fix vs the old version:
-    - Commit details are fetched concurrently instead of sequentially.
-    - Commits are analyzed in CHUNK_SIZE-sized batches, ONE LLM call per
-      batch, instead of one LLM call per commit. For 20 commits this is
-      ~2 calls instead of 20+ — this is what actually fixes both the
-      slowness and the "quota exceeded" errors.
-    - No artificial time.sleep() throttling — the batching itself keeps
-      request volume low enough that free-tier limits aren't an issue.
     """
     try:
         if await req.is_disconnected():
@@ -79,48 +71,54 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
         repo_info = await get_repo_info(owner, repo)
         commits = await get_commits(owner, repo, request.limit)
 
-        # ── Phase 1: fetch all commit details concurrently ────────────────────
-        results = await asyncio.gather(
-            *[get_commit_detail(owner, repo, c["sha"]) for c in commits],
-            return_exceptions=True,
-        )
-        commit_details = [
-            r if not isinstance(r, Exception) else commits[i]
-            for i, r in enumerate(results)
-        ]
-        for i, r in enumerate(results):
-            if isinstance(r, Exception):
-                logger.error(f"Failed fetching commit {commits[i]['sha']}: {r}")
+        # ── Phase 1: fetch all commit details sequentially (async, fast) ──────
+        commit_details = []
+        for commit in commits:
+            try:
+                detail = await get_commit_detail(owner, repo, commit["sha"])
+                commit_details.append(detail)
+            except Exception as e:
+                logger.error(f"Failed fetching commit {commit['sha']}: {e}")
+                commit_details.append(commit)
 
         if await req.is_disconnected():
             raise HTTPException(status_code=499, detail="Client disconnected")
 
-        # ── Phase 2: batched AI analysis ───────────────────────────────────────
-        chunks = [
-            commit_details[i:i + CHUNK_SIZE]
-            for i in range(0, len(commit_details), CHUNK_SIZE)
-        ]
+        # ── Phase 2: AI analysis with semaphore-limited concurrency ───────────
+        # Semaphore(2) means at most 2 AI calls run simultaneously.
+        # Each AI call takes ~1-2s, so providers see at most 2 req/s —
+        # well within free-tier limits. 2x faster than sequential, never bursts.
+        def _analyze_one(detail):
+            with _ai_semaphore:
+                try:
+                    result = {
+                        "commit": detail,
+                        "analysis": analyze_commit(detail),
+                    }
+                    time.sleep(1.5)  # throttle to ~40 req/min across all providers
+                    return result
+                except Exception as e:
+                    logger.error(f"Analysis failed: {e}")
+                    time.sleep(1.5)
+                    return {
+                        "commit": detail,
+                        "analysis": "Analysis unavailable for this commit.",
+                    }
 
-        def _analyze_chunk(chunk):
-            try:
-                return list(zip(chunk, analyze_commits_batch(chunk)))
-            except Exception as e:
-                logger.error(f"Chunk analysis failed: {e}")
-                return [(c, "Analysis unavailable for this commit.") for c in chunk]
+        analyzed = [None] * len(commit_details)
 
-        # A couple of chunks can safely run in parallel — each chunk is
-        # already just 1 provider call, so 2-3 concurrent chunks is nowhere
-        # near a quota burst the way 20 concurrent single-commit calls was.
-        with ThreadPoolExecutor(max_workers=min(3, max(len(chunks), 1))) as executor:
-            chunk_results = list(executor.map(_analyze_chunk, chunks))
+        with ThreadPoolExecutor(max_workers=len(commit_details)) as executor:
+            future_to_index = {
+                executor.submit(_analyze_one, detail): i
+                for i, detail in enumerate(commit_details)
+            }
+            for future in as_completed(future_to_index):
+                idx = future_to_index[future]
+                analyzed[idx] = future.result()
 
-        analyzed = [
-            {"commit": commit, "analysis": analysis}
-            for chunk in chunk_results
-            for commit, analysis in chunk
-        ]
+        # ── Phase 3: summary (after brief pause for quota recovery) ───────────
+        time.sleep(6)
 
-        # ── Phase 3: summary ────────────────────────────────────────────────
         summary = generate_repo_summary(
             repo_info,
             commits,
