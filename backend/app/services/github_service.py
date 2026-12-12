@@ -1,3 +1,4 @@
+import asyncio
 import httpx
 from typing import List, Dict, Any, Optional
 import logging
@@ -93,37 +94,71 @@ async def get_commits(
 
 
 async def get_commit_detail(
-    owner: str, repo: str, sha: str
+    owner: str,
+    repo: str,
+    sha: str,
+    client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Any]:
-    """Get detailed info about a specific commit including file changes."""
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{GITHUB_API}/repos/{owner}/{repo}/commits/{sha}",
-            headers=HEADERS,
-            timeout=15,
-        )
-        response.raise_for_status()
-        data = response.json()
-        stats = data.get("stats", {})
-        files = data.get("files", [])
+    """Get detailed info about a specific commit including file changes.
 
-        return {
-            "sha": data["sha"],
-            "short_sha": data["sha"][:7],
-            "message": data["commit"]["message"],
-            "author": data["commit"]["author"]["name"],
-            "date": data["commit"]["author"]["date"],
-            "additions": stats.get("additions", 0),
-            "deletions": stats.get("deletions", 0),
-            "files_changed": len(files),
-            "files": [
-                {
-                    "filename": f["filename"],
-                    "status": f["status"],
-                    "additions": f.get("additions", 0),
-                    "deletions": f.get("deletions", 0),
-                    "patch": f.get("patch", "")[:2000],
-                }
-                for f in files[:10]
-            ],
-        }
+    Pass a shared `client` to reuse one connection pool for many commits.
+    """
+    if client is None:
+        async with httpx.AsyncClient() as own_client:
+            return await get_commit_detail(owner, repo, sha, own_client)
+
+    response = await client.get(
+        f"{GITHUB_API}/repos/{owner}/{repo}/commits/{sha}",
+        headers=HEADERS,
+        timeout=15,
+    )
+    response.raise_for_status()
+    data = response.json()
+    stats = data.get("stats", {})
+    files = data.get("files", [])
+
+    return {
+        "sha": data["sha"],
+        "short_sha": data["sha"][:7],
+        "message": data["commit"]["message"],
+        "author": data["commit"]["author"]["name"],
+        "date": data["commit"]["author"]["date"],
+        "additions": stats.get("additions", 0),
+        "deletions": stats.get("deletions", 0),
+        "files_changed": len(files),
+        "files": [
+            {
+                "filename": f["filename"],
+                "status": f["status"],
+                "additions": f.get("additions", 0),
+                "deletions": f.get("deletions", 0),
+                "patch": (f.get("patch") or "")[:2000],
+            }
+            for f in files[:10]
+        ],
+    }
+
+
+async def get_commit_details_many(
+    owner: str,
+    repo: str,
+    commits: List[Dict[str, Any]],
+    concurrency: int = 8,
+) -> List[Dict[str, Any]]:
+    """Fetch many commit details in parallel over one shared connection pool.
+
+    Order is preserved. A commit that fails to load falls back to its basic info.
+    """
+    sem = asyncio.Semaphore(concurrency)
+
+    async with httpx.AsyncClient(timeout=15) as client:
+
+        async def one(c: Dict[str, Any]) -> Dict[str, Any]:
+            async with sem:
+                try:
+                    return await get_commit_detail(owner, repo, c["sha"], client)
+                except Exception as e:
+                    logger.error(f"Failed fetching commit {c['sha']}: {e}")
+                    return c
+
+        return list(await asyncio.gather(*(one(c) for c in commits)))
