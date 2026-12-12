@@ -33,10 +33,13 @@ SYSTEM_INSTRUCTION = """You are a Git commit analyzer. Analyze code diffs and ex
 - Never hallucinate — only analyze what is provided"""
 
 # ─── Model Lists ──────────────────────────────────────────────────────────────
+# NOTE: gemini-2.0-* models have been retired by Google (they return 404), so they
+# are removed. If a model here is ever retired, the dead-model check below skips it
+# for an hour instead of wasting a failed call on every commit.
 GEMINI_MODELS = [
-    "gemini-2.0-flash",
+    "gemini-flash-latest",
     "gemini-2.5-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 GROQ_MODELS = [
@@ -49,7 +52,7 @@ GROQ_MODELS = [
 OPENROUTER_MODELS = [
     "openai/gpt-oss-120b:free",
     "meta-llama/llama-3.3-70b-instruct:free",
-     "qwen/qwen3-coder:free",
+    "qwen/qwen3-coder:free",
 ]
 
 # ─── Cooldown — model-level and provider-level ────────────────────────────────
@@ -60,6 +63,7 @@ _provider_skip_until: Dict[str, float] = {}
 _cooldown_lock = threading.Lock()
 
 MODEL_COOLDOWN = 120
+DEAD_MODEL_COOLDOWN = 3600
 PROVIDER_COOLDOWN = 30
 
 
@@ -68,12 +72,12 @@ def _model_cooling(model: str) -> bool:
         return _model_skip_until.get(model, 0) > time.time()
 
 
-def _cool_model(model: str) -> None:
+def _cool_model(model: str, seconds: int = MODEL_COOLDOWN) -> None:
     with _cooldown_lock:
         # Only set if not already cooling — prevents repeated cooldown stampede
         if _model_skip_until.get(model, 0) <= time.time():
-            _model_skip_until[model] = time.time() + MODEL_COOLDOWN
-            logger.warning(f"⏳ Model {model} cooling for {MODEL_COOLDOWN}s")
+            _model_skip_until[model] = time.time() + seconds
+            logger.warning(f"⏳ Model {model} cooling for {seconds}s")
 
 
 def _provider_cooling(provider: str) -> bool:
@@ -121,7 +125,7 @@ def _normalize_commit_output(text: str) -> str:
 def _compute_health(analyses: List[str]) -> tuple[int, str, str]:
     """
     Derive score and label from actual commit analyses.
-    Returns (score: int, label: str) — used by both frontend and summary prompt
+    Returns (score: int, label: str, emoji: str) — used by both frontend and summary prompt
     so badge, label, and AI summary never contradict each other.
     """
     safe  = sum(1 for a in analyses if "🟢" in a)
@@ -181,6 +185,20 @@ def is_quota_error(e: Exception) -> bool:
     ])
 
 
+def is_dead_model_error(e: Exception) -> bool:
+    """The model itself is gone or not allowed for this key (retired, renamed, unsupported)."""
+    msg = str(e).lower()
+    return any(x in msg for x in [
+        "404",
+        "not found",
+        "no longer available",
+        "decommissioned",
+        "deprecated",
+        "not supported",
+        "does not exist",
+    ])
+
+
 # ─── Gemini ───────────────────────────────────────────────────────────────────
 def _try_gemini_stream(prompt: str, max_tokens: int = 300) -> Generator[str, None, None]:
     client = get_gemini_client()
@@ -213,6 +231,9 @@ def _try_gemini_stream(prompt: str, max_tokens: int = 300) -> Generator[str, Non
         except Exception as e:
             if is_quota_error(e):
                 _cool_model(model)
+                continue
+            if is_dead_model_error(e):
+                _cool_model(model, DEAD_MODEL_COOLDOWN)
                 continue
             logger.error(f"❌ Gemini {model}: {e}")
             continue
@@ -259,6 +280,9 @@ def _try_groq_stream(prompt: str, max_tokens: int = 300) -> Generator[str, None,
             if is_quota_error(e):
                 _cool_model(model)
                 continue
+            if is_dead_model_error(e):
+                _cool_model(model, DEAD_MODEL_COOLDOWN)
+                continue
             logger.error(f"❌ Groq {model}: {e}")
             continue
 
@@ -303,6 +327,11 @@ def _try_openrouter_stream(prompt: str, max_tokens: int = 300) -> Generator[str,
             ) as response:
                 if response.status_code == 429:
                     _cool_model(model)
+                    continue
+                if response.status_code in (400, 404):
+                    # Model id retired or not available for this key: skip it for an hour.
+                    logger.warning(f"⚠️ OpenRouter {model}: {response.status_code} (skipping for an hour)")
+                    _cool_model(model, DEAD_MODEL_COOLDOWN)
                     continue
                 if response.status_code != 200:
                     logger.warning(f"⚠️ OpenRouter {model}: {response.status_code}")
