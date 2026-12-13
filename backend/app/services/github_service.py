@@ -15,6 +15,38 @@ HEADERS = {
 }
 
 
+class GitHubRateLimited(Exception):
+    """GitHub is rate-limiting us and a short retry did not clear it."""
+
+
+async def _get(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    """GET with a short retry when GitHub answers 429 (or 403 with the rate limit used up).
+
+    Busy repos such as microsoft/vscode trigger GitHub's secondary rate limit if several
+    requests land at once; waiting a couple of seconds is usually enough.
+    """
+    for attempt in range(3):
+        response = await client.get(url, headers=HEADERS, **kwargs)
+        limited = response.status_code == 429 or (
+            response.status_code == 403
+            and response.headers.get("x-ratelimit-remaining") == "0"
+        )
+        if not limited:
+            return response
+        if attempt == 2:
+            raise GitHubRateLimited(
+                "GitHub is rate-limiting requests right now. Please wait a minute and try again."
+            )
+        try:
+            wait = float(response.headers.get("retry-after", ""))
+        except ValueError:
+            wait = 1.5 * (attempt + 1)
+        wait = min(max(wait, 1.0), 5.0)
+        logger.warning(f"GitHub rate limit ({response.status_code}), retrying in {wait:.1f}s")
+        await asyncio.sleep(wait)
+    raise GitHubRateLimited("GitHub rate limit")  # unreachable, keeps type checkers happy
+
+
 def parse_repo_url(url: str) -> tuple[str, str]:
     """Extract owner and repo from GitHub URL."""
     url = url.strip().rstrip("/")
@@ -28,11 +60,7 @@ def parse_repo_url(url: str) -> tuple[str, str]:
 async def get_repo_info(owner: str, repo: str) -> Dict[str, Any]:
     """Fetch repository metadata."""
     async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{GITHUB_API}/repos/{owner}/{repo}",
-            headers=HEADERS,
-            timeout=15,
-        )
+        response = await _get(client, f"{GITHUB_API}/repos/{owner}/{repo}", timeout=15)
         if response.status_code == 404:
             raise ValueError(f"Repository {owner}/{repo} not found or is private.")
         response.raise_for_status()
@@ -66,9 +94,9 @@ async def get_commits(
         params["sha"] = branch
 
     async with httpx.AsyncClient() as client:
-        response = await client.get(
+        response = await _get(
+            client,
             f"{GITHUB_API}/repos/{owner}/{repo}/commits",
-            headers=HEADERS,
             params=params,
             timeout=20,
         )
@@ -107,10 +135,8 @@ async def get_commit_detail(
         async with httpx.AsyncClient() as own_client:
             return await get_commit_detail(owner, repo, sha, own_client)
 
-    response = await client.get(
-        f"{GITHUB_API}/repos/{owner}/{repo}/commits/{sha}",
-        headers=HEADERS,
-        timeout=15,
+    response = await _get(
+        client, f"{GITHUB_API}/repos/{owner}/{repo}/commits/{sha}", timeout=15
     )
     response.raise_for_status()
     data = response.json()
@@ -157,6 +183,8 @@ async def get_commit_details_many(
             async with sem:
                 try:
                     return await get_commit_detail(owner, repo, c["sha"], client)
+                except GitHubRateLimited:
+                    raise
                 except Exception as e:
                     logger.error(f"Failed fetching commit {c['sha']}: {e}")
                     return c

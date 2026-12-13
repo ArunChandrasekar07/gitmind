@@ -44,10 +44,11 @@ from app.routers import github, analyze
 app.include_router(github.router, prefix="/api/v1/github", tags=["github"])
 app.include_router(analyze.router, prefix="/api/v1/analyze", tags=["analyze"])
 
-@app.get("/health", tags=["system"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["system"])
 async def health():
     return {"status": "healthy", "app": settings.app_name, "version": settings.app_version}
 
-@app.get("/", tags=["system"])
+
+@app.api_route("/", methods=["GET", "HEAD"], tags=["system"])
 async def root():
     return {"message": f"Welcome to {settings.app_name} API", "docs": "/docs"}

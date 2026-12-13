@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from app.services.github_service import (
     parse_repo_url, get_repo_info, get_commits,
-    get_commit_detail, get_commit_details_many,
+    get_commit_detail, get_commit_details_many, GitHubRateLimited,
 )
 from app.services.ai_service import (
     analyze_commit, analyze_commits_batch, generate_repo_summary,
@@ -153,6 +153,8 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
     except HTTPException:
         # Let deliberate HTTP errors (e.g. 499) through instead of turning them into a 500.
         raise
+    except GitHubRateLimited as e:
+        raise HTTPException(status_code=429, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
