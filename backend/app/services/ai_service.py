@@ -536,12 +536,12 @@ def analyze_commits_batch(commits: List[Dict[str, Any]]) -> List[Optional[str]]:
 
     blocks = []
     for i, c in enumerate(commits, 1):
-        files = _build_slim_files(c, patch_limit=350, file_limit=5)
+        files = _build_slim_files(c, patch_limit=600, file_limit=5)
         blocks.append(
             f"=== COMMIT {i} ===\n"
             f"Message: {c['message'][:160]}\n"
             f"+{c.get('additions', 0)} -{c.get('deletions', 0)} across {c.get('files_changed', '?')} files\n"
-            f"Files: {json.dumps(files, indent=None)[:900]}"
+            f"Files: {json.dumps(files, indent=None)[:1500]}"
         )
 
     prompt = f"""Analyze each of the {len(commits)} Git commits below SEPARATELY. Max 110 words per commit.
@@ -599,7 +599,16 @@ def generate_repo_summary(
     # Strip think blocks from analyses before feeding into summary
     # FIX: prevents leaked reasoning tokens from polluting health score reasoning
     clean_analyses = [_strip_think_blocks(a) for a in analyses[:15]]
-    risk_snippets = [a[:200] for a in clean_analyses]
+    # Keep the lines that matter. A plain a[:200] cut off the Risk line, so the summary
+    # model never saw which commits were flagged.
+    def _key_lines(a: str) -> str:
+        keep = [
+            ln.strip() for ln in a.splitlines()
+            if ln.strip().startswith(("**What changed", "What changed", "**Risk", "Risk"))
+        ]
+        return " ".join(keep)[:320] if keep else a[:320]
+
+    risk_snippets = [_key_lines(a) for a in clean_analyses]
 
     # Compute health from actual signal — single source of truth
     # FIX: AI summary must use this label so badge/label/summary never contradict
@@ -614,7 +623,7 @@ Last {len(commits)} commit messages:
 {json.dumps(messages, indent=None)}
 
 Individual commit analyses (risk signals):
-{json.dumps(risk_snippets, indent=None)}
+{json.dumps(risk_snippets, indent=None, ensure_ascii=False)}
 
 The computed health score is {score}/100 and the label is "{health_label}".
 Your Health line MUST use exactly "{health_label}" — do not invent a different label.
