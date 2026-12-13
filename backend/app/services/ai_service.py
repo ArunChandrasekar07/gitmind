@@ -37,22 +37,20 @@ SYSTEM_INSTRUCTION = """You are a Git commit analyzer. Analyze code diffs and ex
 # are removed. If a model here is ever retired, the dead-model check below skips it
 # for an hour instead of wasting a failed call on every commit.
 GEMINI_MODELS = [
+    "gemini-2.5-flash",          # works on your key (see logs)
     "gemini-flash-latest",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-flash-lite-latest",  # unverified; skipped for an hour automatically if it 404s
 ]
 
 GROQ_MODELS = [
-    "openai/gpt-oss-120b",
-    "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile",
-    "qwen/qwen3-32b",
+    "openai/gpt-oss-120b",       # works on your key (see logs)
+    "openai/gpt-oss-20b",        # unverified; skipped for an hour automatically if it 404s
 ]
 
 OPENROUTER_MODELS = [
     "openai/gpt-oss-120b:free",
+    "openai/gpt-oss-20b:free",
     "meta-llama/llama-3.3-70b-instruct:free",
-    "qwen/qwen3-coder:free",
 ]
 
 # ─── Cooldown — model-level and provider-level ────────────────────────────────
@@ -192,6 +190,14 @@ def is_quota_error(e: Exception) -> bool:
         "too many requests",
         "resource_exhausted",
     ])
+
+
+def _next_ready_in(max_wait: float = 60.0) -> Optional[float]:
+    """Seconds until the soonest rate-limited model is usable again (None if nothing is just rate-limited)."""
+    now = time.time()
+    with _cooldown_lock:
+        waits = [t - now for t in _model_skip_until.values() if 0 < t - now <= max_wait]
+    return min(waits) if waits else None
 
 
 def is_dead_model_error(e: Exception) -> bool:
@@ -338,8 +344,13 @@ def _try_openrouter_stream(prompt: str, max_tokens: int = 300) -> Generator[str,
                     _cool_model(model)
                     continue
                 if response.status_code in (400, 404):
-                    # Model id retired or not available for this key: skip it for an hour.
-                    logger.warning(f"⚠️ OpenRouter {model}: {response.status_code} (skipping for an hour)")
+                    # Model id retired, or blocked by your OpenRouter privacy settings: skip for an hour.
+                    try:
+                        response.read()
+                        body = response.text[:300]
+                    except Exception:
+                        body = ""
+                    logger.warning(f"⚠️ OpenRouter {model}: {response.status_code} {body} (skipping for an hour)")
                     _cool_model(model, DEAD_MODEL_COOLDOWN)
                     continue
                 if response.status_code != 200:
@@ -381,26 +392,36 @@ def generate_streaming_response(
         ("OpenRouter", "openrouter", _try_openrouter_stream),
     ]
 
-    for name, key, fn in providers:
-        if _provider_cooling(key):
-            logger.info(f"⏭️  Skip provider {name} (cooling)")
-            continue
-        try:
-            yielded = False
-            full_response = ""
+    # Up to 3 passes. If every provider is merely rate-limited (per-minute free-tier
+    # limits), wait for the soonest one to recover instead of failing straight away.
+    for attempt in range(3):
+        for name, key, fn in providers:
+            if _provider_cooling(key):
+                logger.info(f"⏭️  Skip provider {name} (cooling)")
+                continue
+            try:
+                yielded = False
+                full_response = ""
 
-            for text in fn(prompt, max_tokens):
-                full_response += text
-                yielded = True
+                for text in fn(prompt, max_tokens):
+                    full_response += text
+                    yielded = True
 
-            if yielded:
-                clean = _strip_think_blocks(full_response)
-                if clean:
-                    yield clean
-                return
-        except Exception as e:
-            logger.warning(f"⚠️ {name} failed: {e}")
-            continue
+                if yielded:
+                    clean = _strip_think_blocks(full_response)
+                    if clean:
+                        yield clean
+                    return
+            except Exception as e:
+                logger.warning(f"⚠️ {name} failed: {e}")
+                continue
+
+        wait = _next_ready_in()
+        if wait is None or attempt == 2:
+            break
+        pause = min(wait + 0.5, 30)
+        logger.info(f"⏳ All providers rate-limited, waiting {pause:.1f}s (pass {attempt + 1}/3)")
+        time.sleep(pause)
 
     yield UNAVAILABLE_TEXT
 
@@ -498,6 +519,73 @@ When mentioning version numbers:
 - If uncertain, omit version number"""
 
     return generate_response(prompt, max_tokens=650)
+
+
+# ─── Batch Commit Analysis (one AI call for several commits) ──────────────────
+_BATCH_SPLIT = re.compile(r"^\s*={3,}\s*COMMIT\s+(\d+)\s*={3,}\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def analyze_commits_batch(commits: List[Dict[str, Any]]) -> List[Optional[str]]:
+    """Analyze several commits in ONE model call (far fewer requests against free-tier limits).
+
+    Returns a list aligned with `commits`; an entry is None when the model did not return a
+    usable analysis for that commit, so the caller can retry just those.
+    """
+    if not commits:
+        return []
+
+    blocks = []
+    for i, c in enumerate(commits, 1):
+        files = _build_slim_files(c, patch_limit=350, file_limit=5)
+        blocks.append(
+            f"=== COMMIT {i} ===\n"
+            f"Message: {c['message'][:160]}\n"
+            f"+{c.get('additions', 0)} -{c.get('deletions', 0)} across {c.get('files_changed', '?')} files\n"
+            f"Files: {json.dumps(files, indent=None)[:900]}"
+        )
+
+    prompt = f"""Analyze each of the {len(commits)} Git commits below SEPARATELY. Max 110 words per commit.
+
+{chr(10).join(blocks)}
+
+For EACH commit, output one block that starts with a line exactly like:
+=== COMMIT <number> ===
+followed by this format (STRICT, NO EXCEPTIONS):
+
+**What changed** — 1 concise technical sentence describing the exact code change.
+
+**Impact** — 1-2 concise technical sentences: subsystem affected, why it matters, likely runtime/build/developer impact.
+
+**Risk** — 🟢 Safe OR 🟡 Minor risk OR 🔴 Risk
+
+**Category** — ONE word: feat OR fix OR refactor OR docs OR chore OR perf OR security
+
+RULES:
+1. Output all {len(commits)} blocks, in order, and nothing before the first block
+2. One blank line between sections; never two sections on the same line
+3. Plain markdown only; Category is ONE word
+4. Avoid generic phrases ("improves performance", "bug fix"); name the subsystem or mechanism
+5. Mark 🟡 ONLY for: public API change, auth/security change, DB schema change, cache/routing semantics change, significant runtime logic change, possible downstream breakage
+6. Mark 🔴 ONLY for: explicit vulnerability, credential leak, auth bypass, data loss, severe production breakage
+7. Never warn for: renames, formatting, README, .gitignore, CI changes, dependency bump/removal alone, lint/prettier config, type suppressions
+8. Copy version numbers exactly from the diff; if unsure, omit them"""
+
+    raw = generate_response(prompt, max_tokens=len(commits) * 260 + 200)
+    if is_unavailable(raw):
+        return [None] * len(commits)
+
+    parts = _BATCH_SPLIT.split(raw)
+    # split() gives [preamble, idx1, text1, idx2, text2, ...]
+    out: List[Optional[str]] = [None] * len(commits)
+    for k in range(1, len(parts) - 1, 2):
+        try:
+            idx = int(parts[k]) - 1
+        except ValueError:
+            continue
+        text = _normalize_commit_output(parts[k + 1].strip())
+        if 0 <= idx < len(commits) and "Risk" in text and "What changed" in text:
+            out[idx] = text
+    return out
 
 
 # ─── Repository Summary ───────────────────────────────────────────────────────

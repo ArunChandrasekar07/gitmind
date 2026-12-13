@@ -5,7 +5,8 @@ from app.services.github_service import (
     get_commit_detail, get_commit_details_many,
 )
 from app.services.ai_service import (
-    analyze_commit, generate_repo_summary, stream_commit_analysis, is_unavailable,
+    analyze_commit, analyze_commits_batch, generate_repo_summary,
+    stream_commit_analysis, is_unavailable, UNAVAILABLE_TEXT,
 )
 from app.schemas.repo import BatchAnalysisRequest, CommitAnalysisRequest
 import asyncio
@@ -17,10 +18,11 @@ router = APIRouter()
 
 # At most this many AI calls run at the same time. Higher is faster but hits
 # free-tier rate limits sooner (the provider fallback chain absorbs 429s).
-AI_CONCURRENCY = 2
+AI_CONCURRENCY = 2   # batched calls in flight at once
+BATCH_SIZE = 5       # commits analysed per AI call (10 commits = 2 calls, not 10)
 
 # Seconds to wait before the single retry pass, so per-minute provider limits can reset.
-RETRY_WAIT = 20
+RETRY_WAIT = 8
 
 
 def _local_summary(analyses) -> str:
@@ -93,36 +95,44 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
         if await req.is_disconnected():
             raise HTTPException(status_code=499, detail="Client disconnected")
 
-        # ── Phase 2: AI analysis, AI_CONCURRENCY at a time, off the event loop ──
-        # analyze_commit is blocking, so each call runs in a worker thread.
+        # ── Phase 2: AI analysis, BATCH_SIZE commits per call, off the event loop ──
+        # One call per 5 commits keeps us well inside free-tier per-minute limits.
+        # analyze_commits_batch is blocking, so each call runs in a worker thread.
         sem = asyncio.Semaphore(AI_CONCURRENCY)
+        analyses = [None] * len(commit_details)
 
-        async def analyze_one(detail):
+        async def run_batch(indexes):
             async with sem:
                 try:
-                    analysis = await asyncio.to_thread(analyze_commit, detail)
+                    results = await asyncio.to_thread(
+                        analyze_commits_batch, [commit_details[i] for i in indexes]
+                    )
                 except Exception as e:
-                    logger.error(f"Analysis failed: {e}")
-                    analysis = "Analysis unavailable for this commit."
-                return {"commit": detail, "analysis": analysis}
+                    logger.error(f"Batch analysis failed: {e}")
+                    results = [None] * len(indexes)
+                for i, r in zip(indexes, results):
+                    analyses[i] = r
 
-        analyzed = list(await asyncio.gather(*(analyze_one(d) for d in commit_details)))
+        def chunks(items):
+            return [items[k:k + BATCH_SIZE] for k in range(0, len(items), BATCH_SIZE)]
 
-        # One retry pass for commits that hit a rate limit, after the limits have had time to reset.
-        failed = [i for i, a in enumerate(analyzed) if is_unavailable(a["analysis"])]
-        if failed:
-            logger.warning(f"{len(failed)} commits failed, retrying once in {RETRY_WAIT}s")
+        await asyncio.gather(*(run_batch(c) for c in chunks(list(range(len(commit_details))))))
+
+        # One retry pass for any commit the model skipped or that hit a rate limit.
+        missing = [i for i, r in enumerate(analyses) if not r or is_unavailable(r)]
+        if missing:
+            logger.warning(f"{len(missing)} commits missing, retrying once in {RETRY_WAIT}s")
             await asyncio.sleep(RETRY_WAIT)
-            retry_sem = asyncio.Semaphore(1)
+            await asyncio.gather(*(run_batch(c) for c in chunks(missing)))
 
-            async def retry_one(i):
-                async with retry_sem:
-                    try:
-                        analyzed[i]["analysis"] = await asyncio.to_thread(analyze_commit, analyzed[i]["commit"])
-                    except Exception as e:
-                        logger.error(f"Retry failed: {e}")
-
-            await asyncio.gather(*(retry_one(i) for i in failed))
+        analyzed = [
+            {
+                "commit": commit_details[i],
+                "analysis": analyses[i] if analyses[i] and not is_unavailable(analyses[i])
+                else "Analysis unavailable for this commit.",
+            }
+            for i in range(len(commit_details))
+        ]
 
         # ── Phase 3: summary ──────────────────────────────────────────────────
         analyses = [a["analysis"] for a in analyzed]
