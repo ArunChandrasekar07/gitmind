@@ -5,7 +5,7 @@ from app.services.github_service import (
     get_commit_detail, get_commit_details_many,
 )
 from app.services.ai_service import (
-    analyze_commit, generate_repo_summary, stream_commit_analysis
+    analyze_commit, generate_repo_summary, stream_commit_analysis, is_unavailable,
 )
 from app.schemas.repo import BatchAnalysisRequest, CommitAnalysisRequest
 import asyncio
@@ -17,7 +17,23 @@ router = APIRouter()
 
 # At most this many AI calls run at the same time. Higher is faster but hits
 # free-tier rate limits sooner (the provider fallback chain absorbs 429s).
-AI_CONCURRENCY = 4
+AI_CONCURRENCY = 2
+
+# Seconds to wait before the single retry pass, so per-minute provider limits can reset.
+RETRY_WAIT = 20
+
+
+def _local_summary(analyses) -> str:
+    """Used only when the AI summary still fails after a retry."""
+    ok = [x for x in analyses if not is_unavailable(x)]
+    safe = sum(1 for x in ok if "🟢" in x)
+    warn = sum(1 for x in ok if "🟡" in x)
+    risk = sum(1 for x in ok if "🔴" in x)
+    return (
+        f"AI summary was unavailable, so this is a count only: {len(ok)} of {len(analyses)} "
+        f"commits analyzed ({safe} safe, {warn} minor risk, {risk} risk). "
+        "Re-run the analysis in a minute for the full summary."
+    )
 
 
 @router.post("/commit")
@@ -92,13 +108,30 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
 
         analyzed = list(await asyncio.gather(*(analyze_one(d) for d in commit_details)))
 
+        # One retry pass for commits that hit a rate limit, after the limits have had time to reset.
+        failed = [i for i, a in enumerate(analyzed) if is_unavailable(a["analysis"])]
+        if failed:
+            logger.warning(f"{len(failed)} commits failed, retrying once in {RETRY_WAIT}s")
+            await asyncio.sleep(RETRY_WAIT)
+            retry_sem = asyncio.Semaphore(1)
+
+            async def retry_one(i):
+                async with retry_sem:
+                    try:
+                        analyzed[i]["analysis"] = await asyncio.to_thread(analyze_commit, analyzed[i]["commit"])
+                    except Exception as e:
+                        logger.error(f"Retry failed: {e}")
+
+            await asyncio.gather(*(retry_one(i) for i in failed))
+
         # ── Phase 3: summary ──────────────────────────────────────────────────
-        summary = await asyncio.to_thread(
-            generate_repo_summary,
-            repo_info,
-            commits,
-            [a["analysis"] for a in analyzed],
-        )
+        analyses = [a["analysis"] for a in analyzed]
+        summary = await asyncio.to_thread(generate_repo_summary, repo_info, commits, analyses)
+        if is_unavailable(summary):
+            await asyncio.sleep(RETRY_WAIT)
+            summary = await asyncio.to_thread(generate_repo_summary, repo_info, commits, analyses)
+        if is_unavailable(summary):
+            summary = _local_summary(analyses)
 
         return {
             "repo": repo_info,

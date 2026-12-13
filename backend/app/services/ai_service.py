@@ -62,9 +62,16 @@ _model_skip_until: Dict[str, float] = {}
 _provider_skip_until: Dict[str, float] = {}
 _cooldown_lock = threading.Lock()
 
-MODEL_COOLDOWN = 120
+# Free-tier limits are per minute, so a short cooldown is enough and recovers sooner.
+MODEL_COOLDOWN = 45
 DEAD_MODEL_COOLDOWN = 3600
-PROVIDER_COOLDOWN = 30
+PROVIDER_COOLDOWN = 10
+
+UNAVAILABLE_TEXT = "Analysis unavailable — all providers at capacity. Please try again shortly."
+
+
+def is_unavailable(text: str) -> bool:
+    return (text or "").strip().startswith("Analysis unavailable")
 
 
 def _model_cooling(model: str) -> bool:
@@ -128,9 +135,11 @@ def _compute_health(analyses: List[str]) -> tuple[int, str, str]:
     Returns (score: int, label: str, emoji: str) — used by both frontend and summary prompt
     so badge, label, and AI summary never contradict each other.
     """
-    safe  = sum(1 for a in analyses if "🟢" in a)
-    warn  = sum(1 for a in analyses if "🟡" in a)
-    risk  = sum(1 for a in analyses if "🔴" in a)
+    # Failed analyses carry no risk signal; never count them as safe.
+    valid = [a for a in analyses if not is_unavailable(a)]
+    safe  = sum(1 for a in valid if "🟢" in a)
+    warn  = sum(1 for a in valid if "🟡" in a)
+    risk  = sum(1 for a in valid if "🔴" in a)
     total = max(safe + warn + risk, 1)
 
     score = int((safe * 100 + warn * 50 + risk * 0) / total)
@@ -193,8 +202,6 @@ def is_dead_model_error(e: Exception) -> bool:
         "not found",
         "no longer available",
         "decommissioned",
-        "deprecated",
-        "not supported",
         "does not exist",
     ])
 
@@ -217,7 +224,9 @@ def _try_gemini_stream(prompt: str, max_tokens: int = 300) -> Generator[str, Non
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_INSTRUCTION,
                     temperature=0.15,
-                    max_output_tokens=max_tokens,
+                    # 2.5-style models spend part of this budget on hidden thinking;
+                    # extra room stops them returning an empty answer.
+                    max_output_tokens=max_tokens + 800,
                 ),
             )
             chunks = 0
@@ -393,7 +402,7 @@ def generate_streaming_response(
             logger.warning(f"⚠️ {name} failed: {e}")
             continue
 
-    yield "Analysis unavailable — all providers at capacity. Please try again shortly."
+    yield UNAVAILABLE_TEXT
 
 
 def generate_response(prompt: str, max_tokens: int = 300) -> str:
@@ -402,7 +411,7 @@ def generate_response(prompt: str, max_tokens: int = 300) -> str:
     return _normalize_commit_output(clean)
 
 # ─── Shared file trimmer ──────────────────────────────────────────────────────
-def _build_slim_files(commit: Dict[str, Any], patch_limit: int = 900, file_limit: int = 8) -> list:
+def _build_slim_files(commit: Dict[str, Any], patch_limit: int = 600, file_limit: int = 6) -> list:
     files = commit.get("files", [])
     return [
         {
@@ -426,7 +435,7 @@ Message: {commit['message'][:200]}
 Author: {commit['author']}
 +{commit.get('additions', 0)} -{commit.get('deletions', 0)} across {commit.get('files_changed', '?')} files
 
-Files: {json.dumps(slim_files, indent=None)[:1500]}
+Files: {json.dumps(slim_files, indent=None)[:1200]}
 
 Output EXACTLY in this format (STRICT, NO EXCEPTIONS):
 
@@ -551,7 +560,7 @@ def stream_commit_analysis(commit: Dict[str, Any]) -> Generator[str, None, None]
 Message: {commit['message'][:200]}
 +{commit.get('additions', 0)} -{commit.get('deletions', 0)}
 
-Files: {json.dumps(slim_files, indent=None)[:1500]}
+Files: {json.dumps(slim_files, indent=None)[:1200]}
 
 Output EXACTLY in this format (STRICT, NO EXCEPTIONS):
 
