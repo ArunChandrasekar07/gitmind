@@ -235,13 +235,13 @@ def _try_gemini_stream(prompt: str, max_tokens: int = 300) -> Generator[str, Non
                     max_output_tokens=max_tokens + 800,
                 ),
             )
-            chunks = 0
+            buf: list[str] = []  # per-model buffer: a mid-stream failure must not leak partial text
             for chunk in stream:
                 if chunk.text:
-                    yield chunk.text
-                    chunks += 1
-            if chunks > 0:
-                logger.info(f"✅ Gemini {model}: {chunks} chunks")
+                    buf.append(chunk.text)
+            if buf:
+                logger.info(f"✅ Gemini {model}: {len(buf)} chunks")
+                yield "".join(buf)
                 return
         except Exception as e:
             if is_quota_error(e):
@@ -282,14 +282,14 @@ def _try_groq_stream(prompt: str, max_tokens: int = 300) -> Generator[str, None,
                 max_tokens=max_tokens,
                 temperature=0.1,
             )
-            chunks = 0
+            buf: list[str] = []
             for chunk in stream:
                 text = chunk.choices[0].delta.content
                 if text:
-                    yield text
-                    chunks += 1
-            if chunks > 0:
-                logger.info(f"✅ Groq {model}: {chunks} chunks")
+                    buf.append(text)
+            if buf:
+                logger.info(f"✅ Groq {model}: {len(buf)} chunks")
+                yield "".join(buf)
                 return
         except Exception as e:
             if is_quota_error(e):
@@ -356,7 +356,7 @@ def _try_openrouter_stream(prompt: str, max_tokens: int = 300) -> Generator[str,
                 if response.status_code != 200:
                     logger.warning(f"⚠️ OpenRouter {model}: {response.status_code}")
                     continue
-                chunks = 0
+                buf: list[str] = []
                 for line in response.iter_lines():
                     if line.startswith("data: "):
                         data = line[6:]
@@ -366,12 +366,12 @@ def _try_openrouter_stream(prompt: str, max_tokens: int = 300) -> Generator[str,
                             obj = json.loads(data)
                             text = obj["choices"][0]["delta"].get("content", "")
                             if text:
-                                yield text
-                                chunks += 1
+                                buf.append(text)
                         except Exception:
                             continue
-                if chunks > 0:
-                    logger.info(f"✅ OpenRouter {model}: {chunks} chunks")
+                if buf:
+                    logger.info(f"✅ OpenRouter {model}: {len(buf)} chunks")
+                    yield "".join(buf)
                     return
         except Exception as e:
             logger.warning(f"⚠️ OpenRouter {model}: {e}")

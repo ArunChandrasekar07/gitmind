@@ -10,6 +10,7 @@ from app.services.ai_service import (
 )
 from app.schemas.repo import BatchAnalysisRequest, CommitAnalysisRequest
 import asyncio
+import httpx
 import logging
 import json
 
@@ -85,7 +86,21 @@ async def analyze_batch(request: BatchAnalysisRequest, req: Request):
         repo_info, commits = await asyncio.gather(
             get_repo_info(owner, repo),
             get_commits(owner, repo, request.limit),
+            return_exceptions=True,
         )
+        # Repo info carries the friendly "not found or is private" error,
+        # so it takes priority over whatever the commits call raised.
+        if isinstance(repo_info, BaseException):
+            raise repo_info
+        if isinstance(commits, httpx.HTTPStatusError):
+            code = commits.response.status_code
+            if code == 409:
+                raise ValueError("This repository has no commits to analyze.")
+            if code in (403, 404):
+                raise ValueError(f"Repository {owner}/{repo} not found or is private.")
+            raise commits
+        if isinstance(commits, BaseException):
+            raise commits
         if not commits:
             raise ValueError("This repository has no commits to analyze.")
 
